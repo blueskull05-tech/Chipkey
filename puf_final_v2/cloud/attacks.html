@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PUF Auth · Attack demo</title>
+<link rel="stylesheet" href="/static/ui.css?v=blue">
+<style>
+tbody tr.sel td{background:var(--acsoft)!important}
+tbody tr.clickable{cursor:pointer}
+pre.wire{margin:0;padding:8px 10px;border-radius:8px;background:var(--card2);border:1px solid var(--b);font:11.5px/1.45 var(--mono);white-space:pre-wrap;word-break:break-all;max-height:135px;overflow:auto}
+</style>
+</head><body>
+<header id="topbar"></header>
+<main class="wrap">
+<h1>Attack demo</h1>
+
+
+<div class="card" style="padding:12px 16px"><div class="bar" style="margin:0">
+ <label class="k" for="did">Target device ID</label><input type="text" id="did" value="esp32-001" style="width:150px">
+ <label class="k" for="adm">Admin token</label><input type="password" id="adm" style="width:200px" placeholder="from server.py" autocomplete="off">
+  <label class="k" for="dkey">Device key (optional)</label><input type="password" id="dkey" style="width:200px" placeholder="used for valid-poll replay check" autocomplete="off">
+ <label><input type="checkbox" id="unlk" checked> clear IP throttle after brute-force</label>
+ <button class="p" id="runall">Run all attacks</button>
+ <button id="exp" disabled>Export report (JSON)</button>
+ <button id="clr">Clear</button>
+</div></div>
+
+<div class="stats">
+ <div class="card"><div class="k">Checks run</div><div class="v" id="sTot">0</div></div>
+ <div class="card"><div class="k">Attacks blocked</div><div class="v ok" id="sBlk">0</div></div>
+ <div class="card"><div class="k">Avg server latency</div><div class="v" id="sLat" style="font-size:20px">–</div></div>
+ <div class="card"><div class="k">Status</div><div class="v" id="sSt" style="font-size:18px">Ready</div></div>
+</div>
+
+<div class="charts" style="grid-template-columns:1.25fr 1fr">
+ <div class="card">
+  <div class="bar" style="justify-content:space-between;margin-bottom:6px">
+   <div class="title" style="margin:0">2D Attack Visualizer</div>
+   <span class="pill" id="animBadge">Idle</span>
+  </div>
+  <canvas id="anim" style="height:270px"></canvas>
+ </div>
+ <div class="card">
+  <div class="bar" style="justify-content:space-between;margin-bottom:6px">
+   <div class="title" style="margin:0" id="detTitle">Exact Request &amp; Response Inspector</div>
+   <span class="k">Click any table row to inspect</span>
+  </div>
+  <div class="k" style="margin-bottom:4px">Why it fails</div>
+  <div class="note" id="detWhy" style="margin:0 0 10px">Run an attack below to see the exact HTTP request, headers, JSON payload, and server response.</div>
+  <div class="k" style="margin-bottom:4px">Exact HTTP Request Sent</div>
+  <pre class="wire" id="detReq">–</pre>
+  <div class="k" style="margin:10px 0 4px">Exact Server Response</div>
+  <pre class="wire" id="detRes">–</pre>
+ </div>
+</div>
+
+<div class="card">
+ <div class="bar" style="justify-content:space-between">
+  <div class="title" style="margin:0">Software &amp; protocol attack suite <span class="k">(newest at top)</span></div>
+  <div class="bar" style="margin:0">
+   <button data-run="impersonate">1. Wrong-key impersonation</button>
+   <button data-run="replay">2. Replay</button>
+   <button data-run="telemetry">3. Telemetry spoof</button>
+   <button data-run="poll">4. Poll hijack</button>
+   <button data-run="tamper">5. Register tamper</button>
+   <button data-run="bruteforce">6. Brute-force</button>
+   <button data-run="revoke">7. Block &amp; revoke</button>
+   <button data-run="fuzz">8. Injection &amp; fuzz</button>
+  </div>
+ </div>
+ <div class="scroll"><table>
+  <thead><tr><th>Attack</th><th>Check</th><th>Payload Summary</th><th>Expected</th><th>Actual</th><th>Latency</th><th>Result</th><th>Server response</th></tr></thead>
+  <tbody id="rows"><tr><td colspan="8" class="k">Click <b>Run all attacks</b> or any individual attack button above.</td></tr></tbody>
+ </table></div>
+</div>
+
+<div class="card logcard"><div class="k">Live request &amp; response trace (real-time HTTPS calls)</div><div class="log" id="log"></div></div>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const hex=u=>[...u].map(x=>x.toString(16).padStart(2,'0')).join('');
+const enc=s=>new TextEncoder().encode(s),H64=/^[0-9a-f]{64}$/;
+const h2b=h=>new Uint8Array(h.match(/../g).map(x=>parseInt(x,16)));
+const rhex=n=>hex(crypto.getRandomValues(new Uint8Array(n)));
+const CS=window.crypto&&crypto.subtle;
+
+try{$('adm').value=sessionStorage.getItem('adm')||''}catch(_){}
+$('adm').onchange=()=>{try{sessionStorage.setItem('adm',$('adm').value.trim())}catch(_){}};
+
+/* ---------- Distinct 2D Attack Animator ---------- */
+const cv=$('anim'),ctx=cv.getContext('2d');
+let packets=[],animState={
+ kind:'idle',mode:'Waiting',caption:'Ready — click any attack to visualize live packets',
+ shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0,jobQueued:false
+};
+function spawnPacket(label,color,outcome,delay=0){
+ packets.push({label,color,outcome,t:-delay,done:false,bounced:false,sparks:[]});
+}
+function drawBox(x,y,w,h,title,sub,col,glow){
+ ctx.save();
+ ctx.fillStyle=css('--card2');ctx.strokeStyle=glow?col:css('--b');ctx.lineWidth=glow?2.5:1.5;
+ ctx.beginPath();ctx.roundRect(x-w/2,y-h/2,w,h,12);ctx.fill();ctx.stroke();
+ ctx.fillStyle=col;ctx.font='700 12px system-ui';ctx.textAlign='center';ctx.fillText(title,x,y-6);
+ ctx.fillStyle=css('--mut');ctx.font='11px system-ui';ctx.fillText(sub,x,y+14);
+ ctx.restore();
+}
+function drawLockIcon(x,y,locked){
+ ctx.save();
+ ctx.strokeStyle=locked?css('--bad'):css('--ac');ctx.lineWidth=2.5;
+ ctx.beginPath();ctx.arc(x,y-8,7,Math.PI,0);ctx.stroke();
+ ctx.fillStyle=locked?css('--bad'):css('--ac');
+ ctx.beginPath();ctx.roundRect(x-10,y-4,20,15,4);ctx.fill();
+ ctx.restore();
+}
+function tickAnim(){
+ const dpr=devicePixelRatio||1,w=cv.clientWidth||540,h=cv.clientHeight||270;
+ if(cv.width!==w*dpr||cv.height!==h*dpr){cv.width=w*dpr;cv.height=h*dpr}
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+ const lx=90,rx=w-95,cy=h*0.48,gx=w*0.54;
+
+ // Top caption
+ ctx.fillStyle=css('--tx');ctx.font='600 12px system-ui';ctx.textAlign='center';
+ ctx.fillText(animState.caption,w/2,20);
+
+ // Channel line
+ ctx.strokeStyle=css('--b');ctx.lineWidth=2;ctx.setLineDash([6,5]);
+ ctx.beginPath();ctx.moveTo(lx+68,cy);ctx.lineTo(rx-70,cy);ctx.stroke();ctx.setLineDash([]);
+
+ // Left node(s)
+ if(animState.kind==='impersonate'){
+  drawBox(lx,cy-42,136,54,'ESP1 (Original)','KEY_A (registered)',css('--ac'),false);
+  drawBox(lx,cy+42,136,54,'ESP2 (Second board)','KEY_B (attacker)',css('--bad'),true);
+ }else{
+  drawBox(lx,cy,136,72,'Attacker / Wrong key',animState.mode,css('--bad'),false);
+ }
+
+ // Middle Guard customized per attack
+ const gCol=(animState.locked||animState.shieldFlash>0)?css('--bad'):css('--ac');
+ ctx.save();
+ ctx.fillStyle=gCol;ctx.globalAlpha=0.14;
+ ctx.beginPath();ctx.roundRect(gx-28,cy-52,56,104,10);ctx.fill();ctx.globalAlpha=1;
+ ctx.strokeStyle=gCol;ctx.lineWidth=2;ctx.stroke();
+ ctx.fillStyle=gCol;ctx.font='700 10px system-ui';ctx.textAlign='center';
+ const guardLabels={
+  impersonate:'HMAC ≠',replay:animState.burned?'BURNED':'NONCE',telemetry:'BEARER',
+  poll:'POLL HMAC',tamper:'SHA-256',bruteforce:animState.locked?'IP THROTTLED':'5-TRY',
+  revoke:animState.shredded?'SHREDDED':'TOKEN',fuzz:'REGEX',idle:'GUARD'
+ };
+ ctx.fillText(guardLabels[animState.kind]||'GUARD',gx,cy-58);
+ if(animState.kind==='bruteforce')drawLockIcon(gx,cy+4,animState.locked);
+ else if(animState.kind==='replay'){
+  ctx.font='700 11px system-ui';ctx.fillText(animState.burned?'🔥 USED':'1-USE',gx,cy+5);
+ }else if(animState.kind==='revoke'){
+  ctx.font='700 11px system-ui';ctx.fillText(animState.shredded?'✗ PURGED':'ACTIVE',gx,cy+5);
+ }else if(animState.kind==='fuzz'){
+  ctx.font='700 10px ui-monospace,monospace';ctx.fillText('[A-Za-z0-9]',gx,cy+4);
+ }else{
+  ctx.font='700 11px system-ui';ctx.fillText('VERIFY',gx,cy+4);
+ }
+ ctx.restore();
+
+ // Right Server node + attack-specific meter/state
+ const srvSub=animState.locked?'429 IP Throttled (300s)':(animState.burned?'Nonce Burned':(animState.shredded?'Tokens Purged':'Flask + SQLite'));
+ drawBox(rx,cy,140,72,'PUF Cloud Server',srvSub,css('--ac'),animState.shieldFlash>0);
+
+ if(animState.kind==='bruteforce'){
+  const bx=rx-55,by=cy+54,bw=110;
+  for(let i=0;i<5;i++){
+   ctx.fillStyle=i<animState.lockCount?css('--bad'):css('--b');
+   ctx.beginPath();ctx.roundRect(bx+i*23,by,18,8,3);ctx.fill();
+  }
+  ctx.fillStyle=css('--mut');ctx.font='11px system-ui';ctx.textAlign='center';
+  ctx.fillText(`Failures: ${Math.min(5,animState.lockCount)} / 5`,rx,by+22);
+ }else if(animState.kind==='telemetry'){
+  ctx.fillStyle=css('--mut');ctx.font='11px system-ui';ctx.textAlign='center';
+  ctx.fillText(`DB telemetry rows added: ${animState.dbRows}`,rx,cy+56);
+ }else if(animState.kind==='poll'){
+  ctx.fillStyle=css('--ac');ctx.font='11px system-ui';ctx.textAlign='center';
+  ctx.fillText('Queued jobs: safe (untouched)',rx,cy+56);
+ }
+
+ // Packets
+ for(const p of packets){
+  p.t+=0.015;
+  if(p.t<0)continue;
+  let px,py=cy,alpha=1;
+  if(p.outcome==='pass'){
+   const u=Math.min(1,p.t);
+   px=lx+68+(rx-70-(lx+68))*u;
+   if(u>=1)p.done=true;
+  }else{
+   if(p.t<0.55){
+    const u=p.t/0.55;
+    px=lx+68+(gx-30-(lx+68))*u;
+    if(animState.kind==='impersonate')py=(cy+42)*(1-u)+cy*u;
+   }else{
+    if(!p.bounced){p.bounced=true;animState.shieldFlash=14}
+    const u=Math.min(1,(p.t-0.55)/0.45);
+    px=gx-30-u*78;
+    py=cy+u*56;
+    alpha=Math.max(0,1-u);
+    if(u>=1)p.done=true;
+   }
+  }
+  ctx.save();ctx.globalAlpha=alpha;
+  ctx.fillStyle=p.color;ctx.beginPath();ctx.roundRect(px-50,py-14,100,28,7);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='700 10.5px ui-monospace,monospace';ctx.textAlign='center';
+  ctx.fillText(p.bounced?('✗ '+p.outcome):p.label,px,py+4);
+  ctx.restore();
+ }
+ packets=packets.filter(p=>!p.done);
+ if(animState.shieldFlash>0)animState.shieldFlash--;
+ requestAnimationFrame(tickAnim);
+}
+requestAnimationFrame(tickAnim);
+
+let results=[],selectedIdx=-1,busy=false;
+function log(t,kind){const l=$('log');l.textContent+=new Date().toLocaleTimeString()+'  '+t+'\n';l.scrollTop=l.scrollHeight;if(kind&&window.UI)UI.toast(t,kind)}
+async function sha256Hex(bytes){return hex(new Uint8Array(await CS.digest('SHA-256',bytes)))}
+async function hmacHex(keyHex,msg){
+ const key=await CS.importKey('raw',h2b(keyHex),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ return hex(new Uint8Array(await CS.sign('HMAC',key,enc(msg))));
+}
+function formatReq(method,path,headers,body){
+ const hLines=Object.entries(headers||{}).map(([k,v])=>`${k}: ${k.toLowerCase()==='x-admin-token'?'<admin_token>':v}`);
+ return `${method} ${path}\n`+(hLines.length?hLines.join('\n')+'\n':'Headers: (none)\n')+(body!==null?'\n'+JSON.stringify(body,null,2):'');
+}
+async function callApi(path,method='GET',body=null,headers={}){
+ const sentHdrs={...headers};
+ if(body!==null)sentHdrs['Content-Type']='application/json';
+ const reqText=formatReq(method,path,sentHdrs,body);
+ log(`>> ${method} ${path}${body?' '+JSON.stringify(body):''}`);
+ const t0=performance.now();
+ const r=await fetch(path,{method,headers:sentHdrs,body:body!==null?JSON.stringify(body):undefined});
+ const ms=+(performance.now()-t0).toFixed(1);
+ let j={};try{j=await r.json()}catch(_){}
+ const resText=`HTTP ${r.status} (${ms} ms)\n`+JSON.stringify(j,null,2);
+ log(`<< HTTP ${r.status} (${ms} ms) ${JSON.stringify(j)}`);
+ return {status:r.status,json:j,ms,reqText,resText};
+}
+function showInspector(idx){
+ const r=results[idx];if(!r)return;
+ selectedIdx=idx;
+ $('detTitle').textContent=`${r.attack} — ${r.check}`;
+ $('detWhy').textContent=r.why||'–';
+ $('detReq').textContent=r.reqText||'–';
+ $('detRes').textContent=r.resText||'–';
+ $('animBadge').textContent=r.attack;
+ render();
+}
+function record(attack,check,sent,expected,actual,pass,ms,detail,why,reqText,resText,isSetup=false){
+ results.push({attack,check,sent,expected,actual,pass,ms,detail,why,reqText,resText,isSetup});
+ selectedIdx=results.length-1;
+ $('exp').disabled=!results.length;
+ showInspector(selectedIdx);
+}
+function render(){
+ const attacks=results.filter(r=>!r.isSetup);
+ const blk=attacks.filter(r=>r.pass===true).length;
+ const lats=results.filter(r=>typeof r.ms==='number').map(r=>r.ms);
+ $('sTot').textContent=results.length;$('sBlk').textContent=blk;
+ $('sLat').textContent=lats.length?(lats.reduce((a,b)=>a+b,0)/lats.length).toFixed(1)+' ms':'–';
+ const ordered=results.map((r,idx)=>({r,idx})).reverse(); // newest attack at top
+ $('rows').innerHTML=ordered.length?ordered.map(({r,idx})=>{
+  let cls='wa',lbl='SKIPPED';
+  if(r.isSetup&&r.pass){cls='ok';lbl='✓ SETUP OK'}
+  else if(r.pass===true){cls='ok';lbl='✓ BLOCKED'}
+  else if(r.pass===false){cls='no';lbl='✗ UNEXPECTED'}
+  return `<tr class="clickable${idx===selectedIdx?' sel':''}" data-idx="${idx}"><td><b>${esc(r.attack)}</b></td><td>${esc(r.check)}</td><td class="mono">${esc(r.sent)}</td><td class="mono">${esc(r.expected)}</td><td class="mono">${esc(r.actual)}</td><td class="mono">${r.ms!=null?r.ms+' ms':'–'}</td><td class="${cls}">${lbl}</td><td class="mono">${esc(r.detail)}</td></tr>`;
+ }).join(''):'<tr><td colspan="8" class="k">Click <b>Run all attacks</b> or any individual attack button above.</td></tr>';
+}
+$('rows').onclick=e=>{const tr=e.target.closest('tr[data-idx]');if(tr)showInspector(+tr.dataset.idx)};
+
+async function runImpersonate(){
+ animState={kind:'impersonate',mode:'Random wrong key',caption:'A generated wrong key signs the real device nonce and is rejected',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const did=$('did').value.trim()||'esp32-001',adm=$('adm').value.trim();
+ const cloneKey=rhex(32),chk=await sha256Hex(new Uint8Array([...enc('PUFFE-check'),...h2b(cloneKey)]));
+ const regBody={device_id:did,key:cloneKey,key_check:chk,info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'};
+
+ spawnPacket('REG (no auth)','#d92d20','403',0);
+ const r1=await callApi('/api/register','POST',regBody);
+ record('1. Wrong-key impersonation','Register without admin token',`random_key=${cloneKey.slice(0,16)}… (no X-Admin-Token)`,'403',String(r1.status),r1.status===403,r1.ms,JSON.stringify(r1.json),
+  'Registration is admin-protected; without X-Admin-Token the server rejects the request with 403.',r1.reqText,r1.resText);
+
+ if(adm){
+  spawnPacket('REG dup ID','#b45309','409',0.35);
+  const r2=await callApi('/api/register','POST',regBody,{'X-Admin-Token':adm});
+   record('1. Wrong-key impersonation','Duplicate device_id overwrite',`device_id=${did}, random_key=${cloneKey.slice(0,16)}…`,'409',String(r2.status),r2.status===409,r2.ms,JSON.stringify(r2.json),
+   'An already-registered device_id cannot be overwritten without explicit ?replace=1.',r2.reqText,r2.resText);
+ }else{
+   record('1. Wrong-key impersonation','Duplicate device_id overwrite',`device_id=${did}`,'409','skipped',null,null,'Enter admin token to test',
+   'Enter admin token above to test duplicate registration protection.','(skipped)','(skipped)');
+ }
+
+ const rn=await callApi('/api/nonce?device_id='+encodeURIComponent(did));
+  if(rn.status!==200){record('1. Wrong-key impersonation','Auth with random wrong key',`device_id=${did}`,'401',String(rn.status),false,rn.ms,JSON.stringify(rn.json),'Nonce request failed.',rn.reqText,rn.resText);return}
+  record('1. Wrong-key impersonation','Request challenge nonce',`GET /api/nonce?device_id=${did}`,'200',String(rn.status),true,rn.ms,`nonce=${rn.json.nonce} (ttl ${rn.json.ttl_seconds}s)`,
+   'Server issued a fresh 128-bit CSPRNG nonce valid for 30 seconds.',rn.reqText,rn.resText,true);
+ const sig=await hmacHex(cloneKey,`${did}:${rn.json.nonce}`);
+ spawnPacket('HMAC(KEY_B)','#d92d20','401 bad',0.55);
+ const r3=await callApi('/api/auth','POST',{device_id:did,nonce:rn.json.nonce,response:sig});
+  record('1. Wrong-key impersonation','Auth with random wrong key',`nonce=${rn.json.nonce.slice(0,12)}… hmac=${sig.slice(0,16)}…`,'401 bad-response',`${r3.status} ${r3.json.reason||''}`,r3.status===401&&r3.json.reason==='bad-response',r3.ms,JSON.stringify(r3.json),
+   'A generated random key cannot produce the registered device HMAC. This is a protocol simulation, not a physical clone test.',r3.reqText,r3.resText);
+}
+
+async function runReplay(){
+ animState={kind:'replay',mode:'Sniff & Replay',caption:'1st handshake passes & burns nonce -> 2nd replay bounces off burned nonce',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const adm=$('adm').value.trim(),userKey=$('dkey').value.trim().toLowerCase();
+ let did=$('did').value.trim()||'esp32-001',k=userKey,temp=false;
+ if(!H64.test(k)){
+  if(!adm){record('2. Replay','Replay used nonce','needs key or admin token','401 replayed','skipped',null,null,'Enter admin token or 64-hex device key','Provide admin token or device key.','(skipped)','(skipped)');return}
+  did='esp32-replay-tmp';k=rhex(32);temp=true;
+  const chk=await sha256Hex(new Uint8Array([...enc('PUFFE-check'),...h2b(k)]));
+  await callApi('/api/register?replace=1','POST',{device_id:did,key:k,key_check:chk,info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'},{'X-Admin-Token':adm});
+ }
+ try{
+  const rn=await callApi('/api/nonce?device_id='+encodeURIComponent(did));
+  if(rn.status!==200){record('2. Replay','Obtain fresh nonce',`device_id=${did}`,'200',String(rn.status),false,rn.ms,JSON.stringify(rn.json),'Nonce request failed.',rn.reqText,rn.resText);return}
+  record('2. Replay','Request challenge nonce',`GET /api/nonce?device_id=${did}`,'200',String(rn.status),true,rn.ms,`nonce=${rn.json.nonce} (ttl ${rn.json.ttl_seconds}s)`,
+   'Server issued a fresh 128-bit CSPRNG nonce valid for 30 seconds.',rn.reqText,rn.resText,true);
+  const sig=await hmacHex(k,`${did}:${rn.json.nonce}`),body={device_id:did,nonce:rn.json.nonce,response:sig};
+  spawnPacket('1st HMAC','#16a34a','pass',0);
+  const r1=await callApi('/api/auth','POST',body);
+  animState.burned=true;
+  record('2. Replay','1st auth (valid setup)',`device=${did} nonce=${rn.json.nonce.slice(0,12)}… hmac=${sig.slice(0,16)}…`,'200',String(r1.status),r1.status===200,r1.ms,r1.status===200?'accepted (nonce burned)':JSON.stringify(r1.json),
+   'Legitimate 1st submission succeeds and atomically burns the nonce in SQLite (used=1).',r1.reqText,r1.resText,true);
+  spawnPacket('REPLAY HMAC','#d92d20','401 replay',0.6);
+  const r2=await callApi('/api/auth','POST',body);
+  record('2. Replay','2nd auth (replayed same nonce)',`identical (nonce, hmac) resent`,'401 replayed',`${r2.status} ${r2.json.reason||''}`,r2.status===401&&r2.json.reason==='replayed',r2.ms,JSON.stringify(r2.json),
+   'Resending the exact same valid (nonce, HMAC) pair fails because the nonce is single-use.',r2.reqText,r2.resText);
+ }finally{
+  if(temp)await callApi('/api/devices/'+encodeURIComponent(did),'DELETE',null,{'X-Admin-Token':adm});
+ }
+}
+
+async function runTelemetry(){
+ animState={kind:'telemetry',mode:'Fake Telemetry',caption:'POST /api/telemetry without valid Bearer token adds 0 rows to SQLite',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const payload={temperature_c:99.9},fakeTok='forged_token_'+rhex(6);
+ spawnPacket('NO TOKEN','#d92d20','401',0);
+ const r1=await callApi('/api/telemetry','POST',payload);
+ record('3. Telemetry spoof','POST without Bearer token',`{"temperature_c":99.9} (no Authorization)`,'401',String(r1.status),r1.status===401,r1.ms,JSON.stringify(r1.json),
+  'Telemetry requires a session token obtained only after passing the nonce/HMAC challenge.',r1.reqText,r1.resText);
+ spawnPacket('FAKE TOKEN','#d92d20','401',0.45);
+ const r2=await callApi('/api/telemetry','POST',payload,{'Authorization':'Bearer '+fakeTok});
+ record('3. Telemetry spoof','POST with forged Bearer token',`Bearer ${fakeTok}`,'401',String(r2.status),r2.status===401,r2.ms,JSON.stringify(r2.json),
+  'Server hashes the Bearer token with SHA-256 and finds no matching active session in SQLite.',r2.reqText,r2.resText);
+}
+
+async function runPoll(){
+ animState={kind:'poll',mode:'Poll Challenge',caption:'A short-lived server challenge must be signed once before poll state changes',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const did=$('did').value.trim()||'esp32-001',k=$('dkey').value.trim().toLowerCase();
+ const url='/api/poll?device_id='+encodeURIComponent(did),challenge=await callApi(url);
+ if(challenge.status!==200){record('4. Poll hijack','Obtain short-lived challenge',`GET /api/poll?device_id=${did}`,'200',String(challenge.status),false,challenge.ms,JSON.stringify(challenge.json),challenge.reqText,challenge.resText);return}
+ spawnPacket('POLL (no HMAC)','#d92d20','401',0);
+ const r1=await callApi(url,'POST');
+ record('4. Poll hijack','Poll without HMAC proof',`POST /api/poll?device_id=${did}`,'401',String(r1.status),r1.status===401,r1.ms,JSON.stringify(r1.json),
+  'A poll challenge is not accepted until the request includes a valid HMAC proof.',r1.reqText,r1.resText);
+ const fn=challenge.json.nonce,fp=rhex(32);
+ spawnPacket('POLL (bad HMAC)','#d92d20','401',0.45);
+ const r2=await callApi(url,'POST',null,{'X-Device-Nonce':fn,'X-Device-Proof':fp});
+ record('4. Poll hijack','Poll with wrong HMAC proof',`X-Device-Nonce=${fn.slice(0,12)}… proof=${fp.slice(0,16)}…`,'401',String(r2.status),r2.status===401,r2.ms,JSON.stringify(r2.json),
+  'Wrong poll HMAC is rejected before updating last_seen or picking up queued jobs.',r2.reqText,r2.resText);
+ if(H64.test(k)){
+  const fresh=await callApi(url),n=fresh.json.nonce,proof=await hmacHex(k,`poll:${did}:${n}`),hdrs={'X-Device-Nonce':n,'X-Device-Proof':proof};
+  const r3=await callApi(url,'POST',null,hdrs);
+  record('4. Poll hijack','Valid poll once',`X-Device-Nonce=${n.slice(0,12)}…`,'200',String(r3.status),r3.status===200,r3.ms,JSON.stringify(r3.json),
+   'Valid poll HMAC succeeds once and burns the short-lived server challenge.',r3.reqText,r3.resText,true);
+  const r4=await callApi(url,'POST',null,hdrs);
+  record('4. Poll hijack','Replay same poll nonce',`reused X-Device-Nonce=${n.slice(0,12)}…`,'401',String(r4.status),r4.status===401,r4.ms,JSON.stringify(r4.json),
+   'Replaying a used server challenge is rejected, and expired challenges cannot be reused.',r4.reqText,r4.resText);
+ }
+}
+
+async function runTamper(){
+ animState={kind:'tamper',mode:'Helper Tamper',caption:'Forged key_check tags and invalid BCH info labels fail SHA-256 check',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const did=$('did').value.trim()||'esp32-001',adm=$('adm').value.trim();
+ if(!adm){record('5. Register tamper','Tampered registration checks','needs admin token','400','skipped',null,null,'Enter admin token to test','Admin token required for /api/register.','(skipped)','(skipped)');return}
+ const k='ab'.repeat(32);
+ spawnPacket('BAD key_check','#d92d20','400',0);
+ const r1=await callApi('/api/register','POST',{device_id:did+'-tamper',key:k,key_check:'00'.repeat(32),info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'},{'X-Admin-Token':adm});
+ record('5. Register tamper','Mismatched key_check tag','key=abab… forged key_check=0000…','400',String(r1.status),r1.status===400,r1.ms,JSON.stringify(r1.json),
+  'Server recomputes SHA-256("PUFFE-check" || key) and rejects mismatched tags.',r1.reqText,r1.resText);
+ const chk=await sha256Hex(new Uint8Array([...enc('PUFFE-check'),...h2b(k)]));
+ spawnPacket('BAD BCH info','#d92d20','400',0.45);
+ const r2=await callApi('/api/register','POST',{device_id:did+'-tamper',key:k,key_check:chk,info:'FAKE-SCHEME|NO-BCH'},{'X-Admin-Token':adm});
+ record('5. Register tamper','Invalid BCH info label','info="FAKE-SCHEME|NO-BCH"','400',String(r2.status),r2.status===400,r2.ms,JSON.stringify(r2.json),
+  'Server enforces the SRAM-PUF-FE-v4|BCH(256,k,t=t) construction format.',r2.reqText,r2.resText);
+}
+
+async function runBruteforce(){
+ animState={kind:'bruteforce',mode:'Brute-Force',caption:'5 wrong HMAC guesses throttle only this source IP -> 429',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const did=$('did').value.trim()||'esp32-001',adm=$('adm').value.trim();
+ if(adm){const check=await callApi('/api/stats','GET',null,{'X-Admin-Token':adm});if(check.status!==200){alert('Admin token was rejected; brute-force was not started.');return}}
+ if((!adm||!$('unlk').checked)&&!confirm('Five bad proofs will throttle this source IP for 5 minutes. Continue?'))return;
+ let locked=false;
+ try{
+  for(let i=1;i<=5;i++){
+   const rn=await callApi('/api/nonce?device_id='+encodeURIComponent(did));
+   if(rn.status===429){locked=true;animState.locked=true;animState.lockCount=5;record('6. Brute-force',`Nonce attempt #${i}`,`device_id=${did}`,'429 IP-throttled','429',true,rn.ms,JSON.stringify(rn.json),'This source IP is throttled after five failed proofs; the device remains usable from other addresses.',rn.reqText,rn.resText);break}
+   if(rn.status!==200){record('6. Brute-force',`Nonce attempt #${i}`,`device_id=${did}`,'200 or 429',String(rn.status),false,rn.ms,JSON.stringify(rn.json),'Unexpected nonce error.',rn.reqText,rn.resText);return}
+  record('6. Brute-force',`Request nonce #${i}`,`GET /api/nonce?device_id=${did}`,'200',String(rn.status),true,rn.ms,`nonce=${rn.json.nonce}`,
+   `Issued challenge nonce #${i} before attacker submits guess #${i}.`,rn.reqText,rn.resText,true);
+   const wrongHmac=rhex(32);
+   animState.lockCount=i;
+   spawnPacket(`GUESS #${i}`,'#d92d20','401',0);
+   const ra=await callApi('/api/auth','POST',{device_id:did,nonce:rn.json.nonce,response:wrongHmac});
+   record('6. Brute-force',`Wrong HMAC #${i}`,`nonce=${rn.json.nonce.slice(0,12)}… tried=${wrongHmac.slice(0,16)}…`,'401',String(ra.status),ra.status===401,ra.ms,JSON.stringify(ra.json),
+     `Guessed 256-bit HMAC #${i} failed verification and incremented the source-IP failure counter (${i}/5).`,ra.reqText,ra.resText);
+  }
+  if(!locked){
+   spawnPacket('ATTEMPT #6','#dc2626','429 IP THROTTLED',0.2);
+   const r6=await callApi('/api/nonce?device_id='+encodeURIComponent(did));
+   animState.locked=(r6.status===429);
+   record('6. Brute-force','6th request (source IP throttled)',`GET /api/nonce?device_id=${did}`,'429',String(r6.status),r6.status===429,r6.ms,JSON.stringify(r6.json),
+     'After 5 failed HMACs from this address, the server throttles this source IP for 300 s; other addresses can still authenticate.',r6.reqText,r6.resText);
+  }
+ }finally{
+  if($('unlk').checked&&adm){
+   try{
+    const ru=await callApi('/api/devices/'+encodeURIComponent(did)+'/unlock','POST',null,{'X-Admin-Token':adm});
+    log(`Cleared IP throttle for ${did} -> HTTP ${ru.status}`,ru.status===200?'ok':'bad');
+   }catch(e){log(`Could not clear IP throttle for ${did}: ${e.message}`,'bad')}
+  }
+ }
+}
+
+async function runRevoke(){
+ animState={kind:'revoke',mode:'Token Revoke',caption:'Blocking device shreds active Bearer tokens & blocks ?replace=1',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const adm=$('adm').value.trim();
+ if(!adm){record('7. Block & revoke','Token revocation on block','needs admin token','401','skipped',null,null,'Enter admin token','Admin token required to create/block temporary test device.','(skipped)','(skipped)');return}
+ const td='esp32-atk-tmp',tk=rhex(32),chk=await sha256Hex(new Uint8Array([...enc('PUFFE-check'),...h2b(tk)]));
+ await callApi('/api/register?replace=1','POST',{device_id:td,key:tk,key_check:chk,info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'},{'X-Admin-Token':adm});
+ const rn=await callApi('/api/nonce?device_id='+td),sig=await hmacHex(tk,`${td}:${rn.json.nonce}`);
+ const ra=await callApi('/api/auth','POST',{device_id:td,nonce:rn.json.nonce,response:sig}),token=ra.json.token||'';
+ const rb=await callApi(`/api/devices/${td}/block`,'POST',null,{'X-Admin-Token':adm});
+ animState.shredded=true;
+ record('7. Block & revoke','Block device purges session',`POST /api/devices/${td}/block`,'200',String(rb.status),rb.status===200,rb.ms,JSON.stringify(rb.json),
+  'Blocking a device deletes all its active tokens and invalidates open nonces.',rb.reqText,rb.resText,true);
+ spawnPacket('OLD TOKEN','#d92d20','401',0.1);
+ const rd=await callApi('/api/data','GET',null,{'Authorization':'Bearer '+token});
+ record('7. Block & revoke','Reuse token after block',`Bearer ${token.slice(0,16)}…`,'401',String(rd.status),rd.status===401,rd.ms,JSON.stringify(rd.json),
+  'Previously valid Bearer token is immediately rejected once the device is blocked.',rd.reqText,rd.resText);
+ spawnPacket('REPLACE BLOCKED','#b45309','409',0.45);
+ const rr=await callApi('/api/register?replace=1','POST',{device_id:td,key:tk,key_check:chk,info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'},{'X-Admin-Token':adm});
+ record('7. Block & revoke','Replace blocked device without unblock',`POST /api/register?replace=1 (${td})`,'409',String(rr.status),rr.status===409,rr.ms,JSON.stringify(rr.json),
+  'Re-registering with ?replace=1 cannot bypass a block until an admin explicitly unblocks it.',rr.reqText,rr.resText);
+ await callApi(`/api/devices/${td}`,'DELETE',null,{'X-Admin-Token':adm});
+}
+
+async function runFuzz(){
+ animState={kind:'fuzz',mode:'Injection & Fuzz',caption:'SQLi, malformed hex, and invalid ID characters fail regex allowlists',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};
+ const adm=$('adm').value.trim();
+ spawnPacket("SQLi ' OR 1=1",'#d92d20','401',0);
+ const r1=await callApi('/api/auth','POST',{device_id:"' OR 1=1--",nonce:'aa'.repeat(16),response:'bb'.repeat(32)});
+ record('8. Injection & fuzz','SQL injection in device_id',`device_id="' OR 1=1--"`,'401',String(r1.status),r1.status===401,r1.ms,JSON.stringify(r1.json),
+  'Parameterized SQLite queries treat SQLi strings as literal data; no device matches.',r1.reqText,r1.resText);
+ spawnPacket('BAD HEX NONCE','#d92d20','400',0.35);
+ const r2=await callApi('/api/auth','POST',{device_id:'esp32-001',nonce:'not_hex_32',response:'zz'});
+ record('8. Injection & fuzz','Malformed nonce & response',`nonce="not_hex_32", response="zz"`,'400',String(r2.status),r2.status===400,r2.ms,JSON.stringify(r2.json),
+  'HEX32 and HEX64 regexes reject malformed nonces and signatures before touching the DB.',r2.reqText,r2.resText);
+ if(adm){
+  const badId='esp32<>bad!@#';
+  spawnPacket('BAD ID <>!@#','#d92d20','400',0.65);
+  const r3=await callApi('/api/register','POST',{device_id:badId,key:'ab'.repeat(32),key_check:'00'.repeat(32),info:'SRAM-PUF-FE-v4|BCH(256,131,t=18)'},{'X-Admin-Token':adm});
+  record('8. Injection & fuzz','Special-char injection in device_id',`device_id="${badId}"`,'400',String(r3.status),r3.status===400,r3.ms,JSON.stringify(r3.json),
+   'DEVID allowlist ([A-Za-z0-9_.-]{1,64}) rejects special/HTML characters at registration.',r3.reqText,r3.resText);
+ }
+}
+
+const RUNNERS={impersonate:runImpersonate,replay:runReplay,telemetry:runTelemetry,poll:runPoll,tamper:runTamper,bruteforce:runBruteforce,revoke:runRevoke,fuzz:runFuzz};
+async function exec(names){
+ if(busy)return;
+ if(!CS){log('HTTPS required for WebCrypto HMAC checks. Open https://localhost:5000/attacks','bad');return}
+ busy=true;$('sSt').textContent='Running…';
+ try{
+  for(const n of names){log('=== Running '+n+' ===');await RUNNERS[n]()}
+  const atk=results.filter(r=>!r.isSetup),bad=atk.filter(r=>r.pass===false).length;
+  $('sSt').textContent=bad?'Check failures':'All blocked ✓';
+  log(`Finished: ${atk.filter(r=>r.pass===true).length} attacks blocked, ${bad} unexpected`,bad?'bad':'');
+ }catch(e){$('sSt').textContent='Error';log('Error: '+e.message,'bad')}
+ busy=false;
+}
+ $('runall').onclick=async()=>{const adm=$('adm').value.trim();if(!adm||!$('unlk').checked){alert('Run all includes brute-force and cleanup. Enter a valid admin token and leave “clear IP throttle” checked.');return}const auth=await callApi('/api/stats','GET',null,{'X-Admin-Token':adm});if(auth.status!==200){alert('Admin token was rejected; the suite was not started.');return}if(!confirm('Run the full suite against this device ID? It sends bad proofs, then clears the source-IP throttle at the end.'))return;results=[];selectedIdx=-1;render();exec(['impersonate','replay','telemetry','poll','tamper','revoke','fuzz','bruteforce'])};
+$('clr').onclick=()=>{results=[];selectedIdx=-1;$('log').textContent='';$('sSt').textContent='Ready';$('exp').disabled=true;animState={kind:'idle',mode:'Waiting',caption:'Ready — click any attack to visualize live packets',shieldFlash:0,lockCount:0,locked:false,burned:false,shredded:false,dbRows:0};$('animBadge').textContent='Idle';$('detTitle').textContent='Exact Request & Response Inspector';$('detWhy').textContent='Run an attack below to see the exact HTTP request, headers, JSON payload, and server response.';$('detReq').textContent='–';$('detRes').textContent='–';render()};
+$('exp').onclick=()=>{const out={exported_at:new Date().toISOString(),target_device:$('did').value.trim(),results};const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:'application/json'}));a.download='puf_attack_report.json';a.click()};
+document.querySelectorAll('button[data-run]').forEach(b=>b.onclick=()=>exec([b.dataset.run]));
+</script></body></html>

@@ -1,0 +1,598 @@
+{
+  "info": {
+    "name": "PUF Auth - Attack Demo",
+    "description": "Ready-to-run Postman collection demonstrating software & protocol attacks against the SRAM-PUF cloud server. Folder A is the nonce / clone-rejection demo; run it with the Collection Runner.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://localhost:5000"
+    },
+    {
+      "key": "device_id",
+      "value": "esp32-001"
+    },
+    {
+      "key": "admin_token",
+      "value": "PASTE_ADMIN_TOKEN_HERE"
+    },
+    {
+      "key": "nonce",
+      "value": ""
+    },
+    {
+      "key": "demo_id",
+      "value": "esp32-demo"
+    },
+    {
+      "key": "other_id",
+      "value": "esp32-001"
+    },
+    {
+      "key": "device_key",
+      "value": "abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "key": "clone_key",
+      "value": "5f3a9c1e7b2d4860a1c3e5f7092b4d6e8f0a1b3c5d7e9f102132435465768798"
+    },
+    {
+      "key": "key_check",
+      "value": ""
+    },
+    {
+      "key": "good_response",
+      "value": ""
+    },
+    {
+      "key": "clone_response",
+      "value": ""
+    },
+    {
+      "key": "token",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "A. Nonce security demo (real chip vs clone)",
+      "description": "Run this folder with the Collection Runner (all tests should be green). Postman plays the genuine chip (it knows device_key) and the clone (it only has a different clone_key).",
+      "item": [
+        {
+          "name": "A0. Setup - register the demo device (201)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const k = pm.collectionVariables.get('device_key');",
+                  "const chk = CryptoJS.SHA256(CryptoJS.enc.Latin1.parse('PUFFE-check').concat(CryptoJS.enc.Hex.parse(k))).toString();",
+                  "pm.collectionVariables.set('key_check', chk);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('device registered', () => pm.expect(pm.response.code).to.eql(201));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/register?replace=1",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Admin-Token",
+                "value": "{{admin_token}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{demo_id}}\",\n  \"key\": \"{{device_key}}\",\n  \"key_check\": \"{{key_check}}\",\n  \"info\": \"SRAM-PUF-FE-v4|BCH(256,131,t=18)\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Registers a throw-away demo device whose key Postman knows, so Postman can play the REAL chip. Your real esp32-001 key is never exposed."
+          }
+        },
+        {
+          "name": "A1. Get a nonce for the device",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('Server issued a 128-bit nonce (32 hex chars)', () => { pm.expect(pm.response.code).to.eql(200); pm.expect(j.nonce).to.match(/^[0-9a-f]{32}$/); });",
+                  "pm.collectionVariables.set('nonce', j.nonce);",
+                  "const id = pm.collectionVariables.get('demo_id');",
+                  "const hm = k => CryptoJS.HmacSHA256(id + ':' + j.nonce, CryptoJS.enc.Hex.parse(k)).toString();",
+                  "pm.collectionVariables.set('good_response', hm(pm.collectionVariables.get('device_key')));   // what the REAL chip would answer",
+                  "pm.collectionVariables.set('clone_response', hm(pm.collectionVariables.get('clone_key')));   // what a clone with a different key answers"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/nonce?device_id={{demo_id}}",
+            "header": [],
+            "description": "The server hands a fresh random nonce to ANYONE who asks for this device ID. The nonce is secret-free; what matters is who can answer it."
+          }
+        },
+        {
+          "name": "A2. REAL chip answers its nonce with the right key (200 + token)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('HTTP 200', () => pm.expect(pm.response.code).to.eql(200));",
+                  "pm.test('a session token is issued', () => pm.expect(j.token).to.be.a('string'));",
+                  "pm.collectionVariables.set('token', j.token);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/auth",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{demo_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"{{good_response}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "HMAC-SHA256(key, device_id:nonce) matches what the server computes from the registered key -> accepted, session token issued."
+          }
+        },
+        {
+          "name": "A3. Replay the same nonce + response (401 replayed)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('HTTP 401', () => pm.expect(pm.response.code).to.eql(401));",
+                  "pm.test('reason = replayed', () => pm.expect(j.reason).to.eql('replayed'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/auth",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{demo_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"{{good_response}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "The nonce was burned atomically on first use, so even a perfect copy of the old answer is useless."
+          }
+        },
+        {
+          "name": "A4. Get a fresh nonce",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('Server issued a 128-bit nonce (32 hex chars)', () => { pm.expect(pm.response.code).to.eql(200); pm.expect(j.nonce).to.match(/^[0-9a-f]{32}$/); });",
+                  "pm.collectionVariables.set('nonce', j.nonce);",
+                  "const id = pm.collectionVariables.get('demo_id');",
+                  "const hm = k => CryptoJS.HmacSHA256(id + ':' + j.nonce, CryptoJS.enc.Hex.parse(k)).toString();",
+                  "pm.collectionVariables.set('good_response', hm(pm.collectionVariables.get('device_key')));   // what the REAL chip would answer",
+                  "pm.collectionVariables.set('clone_response', hm(pm.collectionVariables.get('clone_key')));   // what a clone with a different key answers"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/nonce?device_id={{demo_id}}",
+            "header": [],
+            "description": "The server hands a fresh random nonce to ANYONE who asks for this device ID. The nonce is secret-free; what matters is who can answer it."
+          }
+        },
+        {
+          "name": "A5. CLONE answers with its (different) key (401 bad-response)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('HTTP 401', () => pm.expect(pm.response.code).to.eql(401));",
+                  "pm.test('reason = bad-response', () => pm.expect(j.reason).to.eql('bad-response'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/auth",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{demo_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"{{clone_response}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Same nonce, same device ID, wrong key -> HMAC mismatch -> rejected, and the fail counter / source-IP throttle goes up."
+          }
+        },
+        {
+          "name": "A6. Real key on the nonce the clone just used (401 replayed)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('HTTP 401', () => pm.expect(pm.response.code).to.eql(401));",
+                  "pm.test('reason = replayed', () => pm.expect(j.reason).to.eql('replayed'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/auth",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{demo_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"{{good_response}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "A failed attempt also burns the nonce, so the attacker cannot try again on the same challenge."
+          }
+        },
+        {
+          "name": "A7. Get a fresh nonce (issued to the demo device)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('Server issued a 128-bit nonce (32 hex chars)', () => { pm.expect(pm.response.code).to.eql(200); pm.expect(j.nonce).to.match(/^[0-9a-f]{32}$/); });",
+                  "pm.collectionVariables.set('nonce', j.nonce);",
+                  "const id = pm.collectionVariables.get('demo_id');",
+                  "const hm = k => CryptoJS.HmacSHA256(id + ':' + j.nonce, CryptoJS.enc.Hex.parse(k)).toString();",
+                  "pm.collectionVariables.set('good_response', hm(pm.collectionVariables.get('device_key')));   // what the REAL chip would answer",
+                  "pm.collectionVariables.set('clone_response', hm(pm.collectionVariables.get('clone_key')));   // what a clone with a different key answers"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/nonce?device_id={{demo_id}}",
+            "header": [],
+            "description": "The server hands a fresh random nonce to ANYONE who asks for this device ID. The nonce is secret-free; what matters is who can answer it."
+          }
+        },
+        {
+          "name": "A8. Use that nonce as another device (401 unknown-nonce)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const j = pm.response.json();",
+                  "pm.test('HTTP 401', () => pm.expect(pm.response.code).to.eql(401));",
+                  "pm.test('reason = unknown-nonce', () => pm.expect(j.reason).to.eql('unknown-nonce'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{base_url}}/api/auth",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"device_id\": \"{{other_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"{{good_response}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Nonces are bound to the device ID they were issued for."
+          }
+        }
+      ]
+    },
+    {
+      "name": "1a. Impersonate - Register without Admin Token (403)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"{{device_id}}\",\n  \"key\": \"abababababababababababababababababababababababababababababababab\",\n  \"key_check\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n  \"info\": \"SRAM-PUF-FE-v4|BCH(256,131,t=18)\"\n}"
+        },
+        "url": "{{base_url}}/api/register"
+      }
+    },
+    {
+      "name": "1b. Impersonate - Duplicate Device ID (409)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "X-Admin-Token",
+            "value": "{{admin_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"{{device_id}}\",\n  \"key\": \"abababababababababababababababababababababababababababababababab\",\n  \"key_check\": \"c464f8a006564f5b72dc2a2c44f5f06df789448bc8e5a7f875cb12867b3be4f8\",\n  \"info\": \"SRAM-PUF-FE-v4|BCH(256,131,t=18)\"\n}"
+        },
+        "url": "{{base_url}}/api/register"
+      }
+    },
+    {
+      "name": "1c. Get Challenge Nonce (saves {{nonce}})",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const j = pm.response.json();",
+              "if (j && j.nonce) pm.collectionVariables.set('nonce', j.nonce);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/nonce?device_id={{device_id}}"
+      }
+    },
+    {
+      "name": "1d. Impersonate / Brute-Force - Wrong HMAC (401)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"{{device_id}}\",\n  \"nonce\": \"{{nonce}}\",\n  \"response\": \"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\"\n}"
+        },
+        "url": "{{base_url}}/api/auth"
+      }
+    },
+    {
+      "name": "2. Telemetry Spoof - No Bearer Token (401)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"temperature_c\": 99.9\n}"
+        },
+        "url": "{{base_url}}/api/telemetry"
+      }
+    },
+    {
+      "name": "3. Telemetry Spoof - Forged Bearer Token (401)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer forged_token_12345"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"temperature_c\": 99.9\n}"
+        },
+        "url": "{{base_url}}/api/telemetry"
+      }
+    },
+    {
+      "name": "4a. Poll Hijack - No HMAC Proof (401)",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/poll?device_id={{device_id}}"
+      }
+    },
+    {
+      "name": "4b. Poll Hijack - Wrong HMAC Proof (401)",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "X-Device-Nonce",
+            "value": "11223344556677889900aabbccddeeff"
+          },
+          {
+            "key": "X-Device-Proof",
+            "value": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "url": "{{base_url}}/api/poll?device_id={{device_id}}"
+      }
+    },
+    {
+      "name": "5a. Register Tamper - Mismatched key_check (400)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "X-Admin-Token",
+            "value": "{{admin_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"esp32-tamper\",\n  \"key\": \"abababababababababababababababababababababababababababababababab\",\n  \"key_check\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n  \"info\": \"SRAM-PUF-FE-v4|BCH(256,131,t=18)\"\n}"
+        },
+        "url": "{{base_url}}/api/register"
+      }
+    },
+    {
+      "name": "5b. Register Tamper - Invalid BCH info (400)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "X-Admin-Token",
+            "value": "{{admin_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"esp32-tamper\",\n  \"key\": \"abababababababababababababababababababababababababababababababab\",\n  \"key_check\": \"c464f8a006564f5b72dc2a2c44f5f06df789448bc8e5a7f875cb12867b3be4f8\",\n  \"info\": \"FAKE-SCHEME|NO-BCH\"\n}"
+        },
+        "url": "{{base_url}}/api/register"
+      }
+    },
+    {
+      "name": "6. Injection & Fuzz - SQLi in device_id (401)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"' OR 1=1--\",\n  \"nonce\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"response\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n}"
+        },
+        "url": "{{base_url}}/api/auth"
+      }
+    },
+    {
+      "name": "7. Injection & Fuzz - Malformed Hex Nonce (400)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"device_id\": \"{{device_id}}\",\n  \"nonce\": \"not_hex_32\",\n  \"response\": \"zz\"\n}"
+        },
+        "url": "{{base_url}}/api/auth"
+      }
+    },
+    {
+      "name": "8. Admin - Unlock Device After Brute-Force (200)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "X-Admin-Token",
+            "value": "{{admin_token}}"
+          }
+        ],
+        "url": "{{base_url}}/api/devices/{{device_id}}/unlock"
+      }
+    }
+  ]
+}

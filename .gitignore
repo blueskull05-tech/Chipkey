@@ -1,0 +1,13 @@
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Cloud runtime secrets, certificates, and local database
+puf_final_v2/cloud/admin_token.txt
+puf_final_v2/cloud/cloud.db*
+puf_final_v2/cloud/certs/
+
+# Flash dumps from cloning demo
+*.bin

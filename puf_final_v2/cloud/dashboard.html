@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PUF Auth · Control center</title>
+<link rel="stylesheet" href="/static/ui.css?v=blue"></head><body>
+<header id="topbar"></header>
+<main class="wrap">
+<h1>Control center</h1>
+<p class="sub">Pick an ESP32, send its GET request, and watch the handshake: nonce (30 s, single use) → HMAC-SHA-256 with the PUF key → verdict.</p>
+<div class="card" style="padding:12px 16px"><div class="bar" style="margin:0">
+ <label class="k" for="adm">Admin token</label><input type="password" id="adm" style="width:260px" placeholder="printed by server.py" autocomplete="off">
+ <button class="p" id="conn">Connect</button>
+ <span class="st"><span><span class="dot" id="dot"></span><span id="stx">Not connected</span></span></span>
+</div></div>
+<div class="tabs" role="tablist"><button class="on" data-tab="t1">Control</button><button data-tab="t2">Devices</button><button data-tab="t3">Register</button><button data-tab="t4">Test as device</button><button data-tab="t5">Events</button></div>
+
+<section id="t1">
+<div class="card" style="margin-bottom:14px"><div class="k">Choose which ESP32 sends the GET request</div>
+ <div class="bar" style="margin-top:10px">
+  <label>ESP32 <select id="cd" style="min-width:300px"></select></label>
+  <button class="p" id="go">Send GET request from this ESP32</button>
+ </div>
+ <div class="note">The ESP32 polls about every 5 s. Each poll gets a 10 s server challenge, then posts an HMAC proof; only a valid, unused challenge updates status or releases a queued job. Pressing the button queues a command for that device, which then performs <b>GET /api/nonce</b> → <b>POST /api/auth</b> → <b>GET /api/data</b>.</div></div>
+<div class="stats">
+ <div class="card"><div class="k">ESP32s online</div><div class="v" id="sOn">–</div></div>
+ <div class="card"><div class="k">Accepted (24 h)</div><div class="v" id="sOk">–</div></div>
+ <div class="card"><div class="k">Rejected (24 h)</div><div class="v" id="sFl">–</div></div>
+ <div class="card"><div class="k">Nonce time left</div><div class="v" id="sNl">–</div></div>
+</div>
+<div class="card"><div class="title">Current handshake</div>
+ <div class="steps" id="steps">
+  <div class="step"><div class="n">1</div><div class="t">Command queued</div></div>
+  <div class="step"><div class="n">2</div><div class="t">Nonce issued</div></div>
+  <div class="step"><div class="n">3</div><div class="t">HMAC sent</div></div>
+  <div class="step"><div class="n">4</div><div class="t">Verdict</div></div>
+ </div>
+ <div class="meter" title="Time left on the nonce"><i id="meter"></i></div>
+ <div class="kv">
+  <span class="k">Selected ESP32</span><span class="mono" id="hD">–</span>
+  <span class="k">ESP32 address</span><span class="mono" id="hI">–</span>
+  <span class="k">Status</span><span class="mono" id="hS">–</span>
+  <span class="k">Nonce from cloud (128-bit, 30 s)</span><span class="mono copyable" id="hN" title="Click to copy">–</span>
+  <span class="k">Cloud verdict</span><span class="mono" id="hV">–</span>
+ </div>
+ <div class="note">After registration, the ESP32 proves possession with HMAC-SHA256(key, "&lt;device_id&gt;:&lt;nonce&gt;"). Nonces are single-use. Five bad proofs within a minute throttle that source IP for five minutes; requests from other addresses can still authenticate the device.</div></div>
+<div class="card"><div class="k" style="margin-bottom:6px">Handshakes (newest first)</div>
+ <div class="scroll"><table><thead><tr><th>Time</th><th>Device</th><th>ESP32 address</th><th>Nonce</th><th>Outcome</th><th>Answered after</th></tr></thead><tbody id="hs"></tbody></table></div></div>
+</section>
+
+<section id="t2" class="hide">
+<div class="stats">
+ <div class="card"><div class="k">Registered devices</div><div class="v" id="sD">–</div></div>
+ <div class="card"><div class="k">Devices with an IP throttle</div><div class="v" id="sL">–</div></div>
+ <div class="card"><div class="k">Blocked</div><div class="v" id="sB">–</div></div>
+ <div class="card"><div class="k">Active sessions</div><div class="v" id="sS">–</div></div>
+</div>
+<div class="k" style="margin-bottom:6px">Devices (newest first)</div>
+<div class="tiles" id="tiles"><div class="empty">Connect with the admin token to load devices.</div></div>
+</section>
+
+<section id="t3" class="hide">
+<div class="card" style="margin-bottom:14px"><div class="k">Register an ESP32 with its fuzzy-extractor key (one time per device)</div>
+ <div class="form" style="margin-top:10px">
+  <span class="k">Device ID</span><input type="text" id="rd" value="esp32-001">
+  <span class="k">Key (64 hex = 256 bit)</span><input type="password" id="rk" placeholder="③ Final 256-bit key from the PUF dashboard">
+  <span class="k">Key-check tag</span><input type="text" id="rc" placeholder="Key-check tag from the PUF dashboard">
+  <span class="k">Info label</span><input type="text" id="ri" value="SRAM-PUF-FE-v4|BCH(256,131,t=18)">
+  <span></span><label><input type="checkbox" id="rr"> replace if already registered</label>
+ </div>
+ <div class="bar" style="margin-top:10px"><button id="rcalc">Compute check tag from key</button><button class="p" id="rg">Register device</button></div>
+ <div class="mono" id="rout" style="white-space:pre-wrap">–</div>
+ <div class="note">Copy the three values from the PUF dashboard's Fuzzy extractor tab: the final 256-bit key, the key-check tag and the construction label (use the label exactly as shown, e.g. <code>SRAM-PUF-FE-v4|BCH(256,131,t=18)</code>). The server accepts the key only if it is exactly 256 bits and the tag equals SHA-256("PUFFE-check" ‖ key). Registration is the one time the key crosses the network; it is protected by HTTPS (check the lock chip at the top). Each ESP32 needs its own Device ID and its own key.</div></div>
+</section>
+
+<section id="t4" class="hide">
+<div class="card" style="margin-bottom:14px"><div class="k">Challenge–response by hand (this page plays the device; the key is only used inside the browser)</div>
+ <div class="bar" style="margin-top:10px">
+  <label>Device <select id="ad"></select></label>
+  <label>Device key <input type="password" id="ak" style="width:420px" placeholder="64 hex, the PUF-derived key"></label>
+ </div>
+ <div class="bar">
+  <button class="p" id="an">① GET nonce</button>
+  <button class="p" id="aa">② POST response</button>
+ </div>
+ <div class="kv">
+  <span class="k">Nonce (one-time, 30 s)</span><span class="mono copyable" id="vN">–</span>
+  <span class="k">Message signed</span><span class="mono" id="vM">–</span>
+  <span class="k">Response = HMAC-SHA256(key, message)</span><span class="mono copyable" id="vR">–</span>
+  <span class="k">Server verdict</span><span class="mono" id="vV">–</span>
+  <span class="k">Session token</span><span class="mono copyable" id="vT">–</span>
+  <span class="k">GET /api/data with token</span><span class="mono" id="vD">–</span>
+ </div>
+ <div class="note" id="secnote">Press POST response twice on the same nonce to see the replay rejection: the nonce is burned after the first use. A wrong key in the box is rejected as bad-response.</div></div>
+</section>
+
+<section id="t5" class="hide">
+<div class="charts"><div class="card"><div class="k">Authentications per minute, last 30 min (green = accepted, red = rejected)</div><canvas id="c1"></canvas></div></div>
+<div class="card" style="margin-bottom:14px"><div class="k" style="margin-bottom:6px">Recent events</div>
+ <div class="scroll"><table><thead><tr><th>Time</th><th>Device</th><th>Event</th><th>Result</th><th>From</th></tr></thead><tbody id="ev"></tbody></table></div></div>
+</section>
+
+<div class="card logcard"><div class="k">Activity log</div><div class="log" id="log"></div></div>
+</main>
+<script src="/static/ui.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const hex=u=>[...u].map(x=>x.toString(16).padStart(2,'0')).join('');
+const enc=s=>new TextEncoder().encode(s),H64=/^[0-9a-f]{64}$/;
+const CS=window.crypto&&crypto.subtle;
+let tok='';try{tok=sessionStorage.getItem('adm')||''}catch(_){}
+let on=false,devs=[],evs=[],jobs=[],hs=[],skew=0,ttl=30,curNonce=null,optKey='';
+const nowS=()=>Date.now()/1000+skew;
+function log(t,kind){const l=$('log');l.textContent+=new Date().toLocaleTimeString()+'  '+t+'\n';l.scrollTop=l.scrollHeight;if(kind&&window.UI)UI.toast(t,kind==='ok'?'':kind)}
+async function api(path,o={}){if(location.protocol!=='https:')return{s:0,j:{error:'HTTPS required'}};const r=await fetch(path,{...o,headers:{'X-Admin-Token':tok,...(o.headers||{})}});let j={};try{j=await r.json()}catch(_){}return{s:r.status,j}}
+async function plain(path,o){if(location.protocol!=='https:')return{s:0,j:{error:'HTTPS required'}};const r=await fetch(path,o||{});let j={};try{j=await r.json()}catch(_){}return{s:r.status,j}}
+function tab(id){document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x.dataset.tab===id));
+ ['t1','t2','t3','t4','t5'].forEach(t=>$(t).classList.toggle('hide',t!==id));drawC()}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+if(!CS){$('secnote').textContent='⚠ Hand-made authentication needs a secure context (HTTPS). Open this page over https:// (accept or install the certificate first).';['an','aa','rcalc'].forEach(i=>$(i).disabled=true)}
+const hmac=async(k,m)=>{const key=await CS.importKey('raw',k,{name:'HMAC',hash:'SHA-256'},false,['sign']);return new Uint8Array(await CS.sign('HMAC',key,m))};
+const h2b=h=>new Uint8Array(h.match(/../g).map(x=>parseInt(x,16)));
+
+/* ---------- connect & refresh ---------- */
+$('adm').value=tok;
+$('adm').onkeydown=e=>{if(e.key==='Enter')$('conn').click()};
+$('conn').onclick=async()=>{tok=$('adm').value.trim();try{sessionStorage.setItem('adm',tok)}catch(_){}await refresh(true)};
+async function refresh(first){
+ try{const[d,s,e,j,h]=await Promise.all([api('/api/devices'),api('/api/stats'),api('/api/events?limit=300'),api('/api/jobs?limit=20'),api('/api/handshakes?limit=30')]);
+  if(d.s!==200){on=false;$('dot').className='dot';$('stx').textContent=d.s===403?'Wrong admin token':'Server error '+d.s;if(first)log(d.s===403?'Wrong admin token':'Connect failed: HTTP '+d.s,'bad');return}
+  if(first)log('Connected to cloud','ok');
+  on=true;$('dot').className='dot on';$('stx').textContent='Connected';
+  devs=d.j;evs=e.j;jobs=j.j;hs=h.j;skew=s.j.server_time-Date.now()/1000;ttl=s.j.nonce_ttl||30;
+  renderStats(s.j);renderDevs();renderControl();renderEvents();drawC()}
+ catch(err){on=false;$('dot').className='dot';$('stx').textContent='Server unreachable';if(first)log('Connect failed: '+err.message)}}
+setInterval(()=>{if(on&&!document.hidden)refresh(false)},1500);
+setInterval(()=>{if(on)renderCountdown()},250);
+if(tok)refresh(true);
+
+function renderStats(s){$('sD').textContent=s.devices;$('sL').textContent=s.locked;$('sB').textContent=s.blocked;$('sS').textContent=s.sessions;
+ $('sOn').textContent=s.online+' / '+s.devices;$('sOk').textContent=s.ok24;$('sFl').textContent=s.fail24}
+const tm=t=>t?new Date(t*1000).toLocaleString():'never';
+const ago=t=>{if(!t)return 'never';const s=Math.max(0,Math.round(nowS()-t));return s<60?s+' s ago':Math.round(s/60)+' min ago'};
+
+/* ---------- control tab ---------- */
+function renderControl(){
+ const key=devs.map(d=>d.device_id+d.online+d.blocked).join('|');
+ if(key!==optKey){optKey=key;const sel=$('cd'),prev=sel.value;
+  sel.innerHTML=devs.map(d=>`<option value="${esc(d.device_id)}">${esc(d.device_id)}  —  ${d.blocked?'BLOCKED':(d.online?'online '+esc(d.last_ip||''):'offline')}</option>`).join('');
+  if(devs.some(d=>d.device_id===prev))sel.value=prev;
+  const a=$('ad'),pa=a.value;a.innerHTML=devs.map(d=>`<option>${esc(d.device_id)}</option>`).join('');if(devs.some(d=>d.device_id===pa))a.value=pa}
+ $('go').disabled=!devs.length;
+ const j=jobs[0];
+ renderSteps(j);
+ if(!j){['hD','hI','hS','hN','hV'].forEach(i=>{$(i).textContent='–';$(i).className='mono'});renderCountdown();
+  $('hs').innerHTML=hsRows();return}
+ const d=devs.find(x=>x.device_id===j.device_id);
+ $('hD').textContent=j.device_id;$('hI').textContent=d&&d.last_ip?d.last_ip:'–';
+  const S={queued:['① Command queued: waiting for the ESP32 to poll (it checks about every 5 s)',''],
+  picked:['② ESP32 received the command and is requesting a nonce…',''],
+  nonce_issued:['③ Nonce issued: waiting for the ESP32\'s HMAC response',''],
+  accepted:['✓ Finished: authentication accepted','ok'],rejected:['✗ Finished: rejected','no'],
+  timeout:['✗ '+(j.detail||'timed out'),'no'],superseded:['Replaced by a newer request','wa']}[j.state]||[j.state,''];
+ $('hS').textContent=S[0];$('hS').className='mono '+S[1];
+ $('hN').textContent=j.nonce||'–';
+ const v=$('hV');
+ if(j.state==='accepted'){v.textContent='✓ ACCEPTED — HMAC verified, nonce burned';v.className='mono ok'}
+ else if(j.state==='rejected'){
+  const W={'bad-response':'wrong HMAC: the key in the ESP32 sketch is not the key registered for this device. Compare the "Key fingerprint" on the Devices tab with the one the ESP32 prints at boot.',
+   'expired':'answered after more than 30 s','replayed':'this nonce was already used','unknown-nonce':'nonce was not issued by this server'};
+  v.textContent='✗ REJECTED — '+(W[j.detail]||j.detail||'');v.className='mono no'}
+ else{v.textContent='–';v.className='mono'}
+ renderCountdown();$('hs').innerHTML=hsRows()}
+function renderCountdown(){
+ const j=jobs[0],m=$('meter');
+ if(j&&j.state==='nonce_issued'&&j.nonce_at){const left=Math.max(0,j.nonce_at+ttl-nowS());$('sNl').textContent=Math.ceil(left)+' s';m.style.width=(left/ttl*100)+'%';m.className=left<8?'low':''}
+ else{$('sNl').textContent='–';m.style.width='0'}}
+function renderSteps(j){
+ const el=[...document.querySelectorAll('#steps .step')];let done=0,now=-1,fail=-1;
+ if(j){const st=j.state,dt=j.detail||'';
+  if(st==='queued')now=0;else if(st==='picked'){done=1;now=1}else if(st==='nonce_issued'){done=2;now=2}
+  else if(st==='accepted')done=4;else if(st==='rejected'){done=3;fail=3}
+  else if(st==='timeout'){fail=/did not poll/.test(dt)?0:(/never asked/.test(dt)?1:2);done=fail}}
+ el.forEach((e,i)=>e.className='step'+(i<done?' done':'')+(i===now?' now':'')+(i===fail?' fail':''))}
+function hsRows(){return hs.length?hs.map(h=>{
+ const t=h.responded?(h.responded-h.issued).toFixed(2)+' s':'–',o=h.outcome||(h.expires<nowS()?'no response':'waiting');
+ return `<tr><td>${new Date(h.issued*1000).toLocaleTimeString()}</td><td>${esc(h.device_id)}</td><td class="mono">${esc(h.ip||'')}</td><td class="mono">${esc((h.nonce||'').slice(0,12))}…</td><td class="${o==='accepted'?'ok':(o==='waiting'?'':'no')}">${esc(o)}</td><td>${t}</td></tr>`}).join(''):'<tr><td colspan="6" class="k">No handshakes yet.</td></tr>'}
+$('go').onclick=async()=>{const id=$('cd').value;if(!id){log('Select an ESP32 first','wa');return}
+ const r=await api('/api/devices/'+encodeURIComponent(id)+'/trigger',{method:'POST'});
+ if(r.s!==200){log('Trigger failed: HTTP '+r.s+' '+(r.j.error||''),'bad');return}
+ log(`GET request queued for ${id} (job ${r.j.job})`+(r.j.online?'':'  ⚠ this ESP32 has not polled in the last 10 s; check its power/Wi-Fi and the server address in its sketch'),r.j.online?'ok':'wa');refresh()};
+
+/* ---------- devices tab ---------- */
+function renderDevs(){
+ const t=nowS();
+ $('tiles').innerHTML=devs.length?devs.map(d=>{const lk=d.rate_limited_until>t,id=esc(d.device_id);return `<div class="card tile">
+  <div class="h"><b>${id}</b><span><span class="pill ${d.online?'':'off'}">${d.online?'Online':'Offline'}</span> ${d.blocked?'<span class="pill lock">Blocked</span>':`<span class="pill ${lk?'lock':''}">${lk?'Source IP throttled':'Active'}</span>`}</span></div>
+  <div class="k">ESP32 address / last poll</div><div class="mono">${esc(d.last_ip||'–')} · ${ago(d.last_seen)}</div>
+  <div class="k" style="margin-top:6px">Key fingerprint</div><div class="key copyable" data-copy="${esc(d.key_fp||'')}">${esc(d.key_fp||'–')}…</div>
+  <div class="k" style="margin-top:6px">Construction</div><div class="mono">${esc(d.info||'–')}</div>
+  <div class="k" style="margin-top:6px">Registered</div><div class="mono">${tm(d.created)}</div>
+  <div class="k" style="margin-top:6px">Last successful auth</div><div class="mono">${tm(d.last_auth)}</div>
+  <div class="k" style="margin-top:6px">Bad proofs since last valid auth</div><div class="mono">${d.fails}${lk?' · an IP cooldown is active':''}</div>
+  <div class="bar" style="margin:10px 0 0"><button data-a="page" data-id="${id}">Open page</button><button class="p" data-a="send" data-id="${id}" ${d.blocked?'disabled':''}>Send GET request</button>${d.blocked?`<button data-a="unblock" data-id="${id}">Unblock</button>`:`<button data-a="block" data-id="${id}">Block</button>`}${lk?`<button data-a="unlock" data-id="${id}">Clear IP throttle</button>`:''}<button class="d" data-a="del" data-id="${id}">Delete</button></div></div>`}).join('')
+  :'<div class="empty">No devices registered yet. Use the <b>Register</b> tab, or the PUF lab page for one-click enrolment.</div>'}
+$('tiles').onclick=async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.id;
+ if(b.dataset.a==='page'){window.open('/device/'+encodeURIComponent(id),'_blank');return}
+ if(b.dataset.a==='send'){$('cd').value=id;tab('t1');$('go').click()}
+ if(b.dataset.a==='unlock'){await api('/api/devices/'+encodeURIComponent(id)+'/unlock',{method:'POST'});log('Cleared source-IP throttles for '+id,'ok');refresh()}
+ if(b.dataset.a==='block'){await api('/api/devices/'+encodeURIComponent(id)+'/block',{method:'POST'});log('Blocked '+id+': it cannot authenticate until unblocked','wa');refresh()}
+ if(b.dataset.a==='unblock'){await api('/api/devices/'+encodeURIComponent(id)+'/unblock',{method:'POST'});log('Unblocked '+id,'ok');refresh()}
+ if(b.dataset.a==='del'&&confirm('Delete '+id+'? Its key and ALL its handshakes, sessions and events are erased from the cloud. This cannot be undone.')){await api('/api/devices/'+encodeURIComponent(id),{method:'DELETE'});log('Deleted '+id+' and all its records','wa');refresh()}};
+
+/* ---------- register ---------- */
+$('rcalc').onclick=async()=>{const k=$('rk').value.trim().toLowerCase();if(!H64.test(k)){$('rout').textContent='Key must be 64 hex characters.';return}
+ $('rc').value=hex(new Uint8Array(await CS.digest('SHA-256',new Uint8Array([...enc('PUFFE-check'),...h2b(k)]))))};
+$('rg').onclick=async()=>{
+ const body={device_id:$('rd').value.trim(),key:$('rk').value.trim().toLowerCase(),key_check:$('rc').value.trim().toLowerCase(),info:$('ri').value.trim()};
+ const r=await api('/api/register'+($('rr').checked?'?replace=1':''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ $('rout').textContent=`HTTP ${r.s}: ${JSON.stringify(r.j)}`;log(r.s===201?`Registered ${body.device_id}`:`Register ${body.device_id} failed: ${r.j.error||r.s}`,r.s===201?'ok':'bad');if(r.s===201)$('rk').value='';refresh()};
+
+/* ---------- authenticate by hand ---------- */
+$('an').onclick=async()=>{const id=$('ad').value;if(!id){log('Pick a device');return}
+ const r=await plain('/api/nonce?device_id='+encodeURIComponent(id));
+ if(r.s!==200){curNonce=null;$('vN').textContent=`HTTP ${r.s}: ${JSON.stringify(r.j)}`;return}
+ curNonce={id,n:r.j.nonce,at:Date.now()};$('vN').textContent=r.j.nonce+'   (ttl '+r.j.ttl_seconds+' s)';['vM','vR','vV','vT','vD'].forEach(i=>$(i).textContent='–');log('Nonce issued for '+id);refresh()};
+async function respond(){
+ if(!curNonce){log('Request a nonce first');return}
+ const k=$('ak').value.trim().toLowerCase();if(!H64.test(k)){$('vV').textContent='Key must be 64 hex characters.';return}
+ const kb=h2b(k);
+ const msg=`${curNonce.id}:${curNonce.n}`,resp=hex(await hmac(kb,enc(msg)));
+ $('vM').textContent=msg;$('vR').textContent=resp;
+ const r=await plain('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({device_id:curNonce.id,nonce:curNonce.n,response:resp})});
+ $('vV').innerHTML=`<span class="${r.s===200?'ok':'no'}">${r.s===200?'✓ ACCEPTED':'✗ REJECTED'}</span>  HTTP ${r.s} ${r.s===200?'':esc(JSON.stringify(r.j))}`;
+ if(r.s===200){$('vT').textContent=r.j.token;const d=await plain('/api/data',{headers:{Authorization:'Bearer '+r.j.token}});$('vD').textContent=`HTTP ${d.s}: ${JSON.stringify(d.j)}`}
+ else{$('vT').textContent='–';$('vD').textContent='–'}
+ log(`Auth → ${r.s}`);refresh()}
+$('aa').onclick=respond;
+
+/* ---------- events ---------- */
+function renderEvents(){
+ $('ev').innerHTML=evs.slice(0,100).map(e=>`<tr><td>${new Date(e.ts*1000).toLocaleTimeString()}</td><td>${esc(e.device_id)}</td><td>${esc(e.event)}</td><td class="${e.ok?'ok':'no'}">${e.ok?'✓':'✗'}</td><td class="mono">${esc(e.ip||'')}</td></tr>`).join('')}
+function drawC(){
+ const c=$('c1');if(!c||$('t5').classList.contains('hide'))return;
+ const r=c.getBoundingClientRect(),d=devicePixelRatio||1;c.width=r.width*d;c.height=r.height*d;
+ const g=c.getContext('2d');g.scale(d,d);g.clearRect(0,0,r.width,r.height);
+ const W=r.width,Hh=r.height,P={l:28,r:8,t:6,b:16},now=nowS(),B=30,ok=Array(B).fill(0),bad=Array(B).fill(0);
+ evs.forEach(e=>{const i=B-1-Math.floor((now-e.ts)/60);if(i<0||i>=B)return;if(e.event==='auth')ok[i]++;else if(e.event.startsWith('auth:'))bad[i]++});
+ const mx=Math.max(4,...ok.map((v,i)=>v+bad[i])),bw=(W-P.l-P.r)/B;
+ g.strokeStyle=css('--b');g.fillStyle=css('--mut');g.font='10px system-ui';
+ for(let i=0;i<=4;i++){const y=P.t+(Hh-P.t-P.b)*i/4;g.beginPath();g.moveTo(P.l,y);g.lineTo(W-P.r,y);g.stroke();g.fillText(Math.round(mx*(1-i/4)),2,y+3)}
+ const hh=v=>v/mx*(Hh-P.t-P.b);
+ for(let i=0;i<B;i++){const x=P.l+i*bw+1;g.fillStyle='#22c55e';g.fillRect(x,Hh-P.b-hh(ok[i]),bw-2,hh(ok[i]));g.fillStyle=css('--bad');g.fillRect(x,Hh-P.b-hh(ok[i])-hh(bad[i]),bw-2,hh(bad[i]))}
+ g.fillStyle=css('--mut');g.fillText('30 min ago',P.l,Hh-2);g.fillText('now',W-P.r-18,Hh-2)}
+addEventListener('resize',drawC);
+</script></body></html>
